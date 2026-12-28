@@ -5,7 +5,7 @@
 ![Version](https://img.shields.io/badge/release-v1.0.0-10B981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
-**System-Wide Realtime AI Grammar & Writing Assistant for Windows** — an open-source, lightweight Grammarly + RewriteBar alternative that works across **Microsoft Word, Chrome, Edge, Firefox, Outlook, Slack, Discord, Notion, Notepad**, and other Windows apps using Microsoft's native UI Automation API, powered by your choice of free-tier, low-cost, or 100% offline local AI.
+**System-Wide Realtime AI Grammar & Writing Assistant for Windows** — an open-source, lightweight Grammar-checkup + RewriteBar alternative that works across **Microsoft Word, Chrome, Edge, Firefox, Outlook, Slack, Discord, Notion, Notepad**, and other Windows apps using Microsoft's native UI Automation API, powered by your choice of free-tier, low-cost, or 100% offline local AI.
 
 ---
 
@@ -14,7 +14,7 @@
 - **Smart Sentence-Aware Debounce:** Triggers quickly (~650 ms) after `.` `?` `!`, waits longer mid-sentence or after connectors (`and`, `because`), and automatically skips URLs, emails, and raw numbers to save API calls.
 - **Quiet Writing Mode:** Choose **Silent**, **Balanced** *(default — no `"Looks good"` spam, 450 ms delayed spinner)*, or **Verbose**.
 - **Safe Transactional Replace + Undo (`Ctrl+Alt+Z`):** Verifies the target text hasn't changed before replacing, protects very long paragraphs from truncation, and lets you undo the last replacement with one click or hotkey.
-- **Keyboard-First Floating Card (Grammarly + RewriteBar Style):**
+- **Keyboard-First Floating Card (Grammar-check + RewriteBar Style):**
   - Inline word-level diff **or** one-click **Clean text** view
   - 5 Tone & Domain Modes: **Fix**, **Formal**, **Concise**, **Academic**, and **TH→EN** (Thai / mixed Thai-English → natural English)
   - 1-Tap Refinement Chips: **Shorter**, **Warmer**, **Plain**, and **Bullets**
