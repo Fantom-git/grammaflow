@@ -1,0 +1,28 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+*.spec
+grammaflow.ico
+
+# Local logs, secrets & user configs (NEVER commit!)
+*.log
+config.json
+.env
+.env.*
+*.pid
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
