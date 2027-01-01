@@ -3,18 +3,30 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from config import AppConfig
+from config import APP_NAME, APP_VERSION, AppConfig
 from text_utils import detect_number_changes
+
+GRAMMAFLOW_USER_AGENT = f"{APP_NAME}/{APP_VERSION}"
+_OPENCODE_PROVIDER_IDS = frozenset({"opencode", "zen", "opencode-go", "opencode_go"})
+_RESERVED_HEADERS = frozenset({"host", "content-length", "connection", "transfer-encoding"})
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_NON_CHAT_MODEL_TYPES = frozenset({"embedding", "embeddings", "image", "audio", "rerank", "moderation"})
+_API_SUFFIX_RE = re.compile(r"/(?:chat/completions|completions|responses|messages)$", re.IGNORECASE)
+_MODELS_SUFFIX_RE = re.compile(r"/models(?:/.*)?$", re.IGNORECASE)
+_VERSION_SEG_RE = re.compile(r"(?:^|/)v\d+(?:beta\d*)?(?:/|$)", re.IGNORECASE)
 
 MODE_INSTRUCTIONS: Dict[str, str] = {
     "fix": (
@@ -138,6 +150,140 @@ def _build_user_prompt(text: str, mode: str, cfg: AppConfig, custom_instruction:
     return f"{header}\n\nText:\n{text}"
 
 
+def checked_http_url(raw_url: str) -> Any:
+    """Validate an HTTP(S) URL without embedded credentials and strip fragments."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("API endpoint URL is empty.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Use an HTTP(S) API endpoint URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Use an HTTP(S) URL without embedded credentials.")
+    return parsed._replace(fragment="")
+
+
+def resolve_openai_endpoint(raw_url: str, endpoint: str = "chat/completions") -> str:
+    """Normalize an OpenAI-compatible URL, preserving provider prefixes and ensuring /v1."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = checked_http_url(cleaned)
+    path = parsed.path.rstrip("/")
+    path = _API_SUFFIX_RE.sub("", path)
+    path = _MODELS_SUFFIX_RE.sub("", path)
+    if not _VERSION_SEG_RE.search(path):
+        path = f"{path}/v1"
+    new_path = f"{path}/{endpoint.lstrip('/')}"
+    query = "" if endpoint == "models" else parsed.query
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, query, ""))
+
+
+def resolve_openai_chat_url(raw_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL or full URL to its /chat/completions endpoint."""
+    return resolve_openai_endpoint(raw_url, "chat/completions")
+
+
+def is_opencode_endpoint(api_url: str, provider: str = "") -> bool:
+    """Explicit OpenCode presets may use a gateway; auto-detection requires exact official origin."""
+    if (provider or "").lower() in _OPENCODE_PROVIDER_IDS:
+        return True
+    try:
+        parsed = checked_http_url(api_url)
+    except ValueError:
+        return False
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return origin == "https://opencode.ai" and bool(re.match(r"^/(?:inference|zen)(?:/|$)", parsed.path, re.IGNORECASE))
+
+
+def resolve_model_list_url(api_url: str, provider: str = "") -> str:
+    """Derive the model discovery URL for OpenAI-compatible and OpenCode endpoints."""
+    parsed = checked_http_url(api_url)
+    if is_opencode_endpoint(api_url, provider):
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        if origin == "https://opencode.ai":
+            legacy = bool(re.match(r"^/zen(?:/|$)", parsed.path, re.IGNORECASE))
+            is_go = bool(re.match(r"^/(?:zen|inference)/go(?:/|$)", parsed.path, re.IGNORECASE)) or (
+                (provider or "").lower() in ("opencode-go", "opencode_go")
+            )
+            new_path = f"/{'zen' if legacy else 'inference'}{'/go' if is_go else ''}/v1/models"
+            return urlunsplit((parsed.scheme, parsed.netloc, new_path, "", ""))
+    return resolve_openai_endpoint(api_url, "models")
+
+
+def describe_opencode_access_error(status: int, body: str = "") -> str:
+    """Classify OpenCode auth/access errors without echoing credentials or full bodies."""
+    if status == 403 and re.search(r"free tier can only be used from within opencode", body or "", re.IGNORECASE):
+        return (
+            "OpenCode restricts this free model to its own client (HTTP 403). "
+            "Choose a model available to external clients through the OpenCode API."
+        )
+    if status == 401:
+        return (
+            "OpenCode authentication rejected (HTTP 401). Add a valid OpenCode API key "
+            "for paid/Go models."
+        )
+    return (
+        f"OpenCode denied access (HTTP {status}). Check the model name, API key, "
+        "or Go subscription."
+    )
+
+
+def validate_custom_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Validate optional custom HTTP headers, rejecting reserved or malformed entries."""
+    clean: Dict[str, str] = {}
+    if not headers:
+        return clean
+    for raw_key, raw_val in headers.items():
+        key = str(raw_key).strip()
+        val = str(raw_val).strip()
+        if not key or not _HEADER_NAME_RE.match(key):
+            raise ValueError(f"Invalid HTTP header name: {key!r}")
+        if key.lower() in _RESERVED_HEADERS:
+            raise ValueError(f"Reserved HTTP header is not allowed: {key}")
+        if "\r" in val or "\n" in val or "\x00" in val:
+            raise ValueError(f"Invalid control character in header value: {key}")
+        clean[key] = val
+    return clean
+
+
+def parse_discovered_models(data: Any) -> List[str]:
+    """Parse model IDs from OpenAI-style /models payloads, excluding non-chat models."""
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("data")
+        if not isinstance(items, list):
+            items = data.get("models")
+        if not isinstance(items, list) and isinstance(data.get("output"), dict):
+            items = data["output"].get("models")
+    else:
+        raise ValueError("Provider did not return a JSON model list.")
+    if not isinstance(items, list):
+        raise ValueError("Provider response has no model list.")
+
+    seen = set()
+    result: List[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type", "")).lower()
+        if item_type in _NON_CHAT_MODEL_TYPES:
+            continue
+        arch = item.get("architecture")
+        if isinstance(arch, dict):
+            out_mods = arch.get("output_modalities")
+            if isinstance(out_mods, list) and "text" not in out_mods:
+                continue
+        model_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+        model_id = re.sub(r"^models/", "", model_id)
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        result.append(model_id)
+    return result
+
+
 def list_ollama_models(base_url: str = "http://localhost:11434/api/chat", timeout_s: float = 3.0) -> List[str]:
     """Query local Ollama /api/tags to discover installed models."""
     root = base_url.split("/api/")[0].rstrip("/") if "/api/" in base_url else base_url.rstrip("/")
@@ -147,6 +293,49 @@ def list_ollama_models(base_url: str = "http://localhost:11434/api/chat", timeou
         raise RuntimeError(f"Ollama HTTP {resp.status_code}")
     models = resp.json().get("models") or []
     return [str(m.get("name", "")).strip() for m in models if m.get("name")]
+
+
+def discover_provider_models(
+    cfg: AppConfig,
+    provider: Optional[str] = None,
+    timeout_s: float = 8.0,
+) -> List[str]:
+    """Discover models for Ollama, Gemini, OpenCode, or any OpenAI-compatible endpoint."""
+    p = provider or cfg.provider
+    base_url = cfg.get_base_url(p)
+    if p == "languagetool":
+        return ["auto"]
+    if p == "ollama":
+        return list_ollama_models(base_url or "http://localhost:11434/api/chat", timeout_s=min(timeout_s, 5.0))
+
+    api_key = cfg.get_api_key(p)
+    custom_headers = validate_custom_headers(cfg.get_custom_headers(p))
+    if p == "gemini":
+        parsed = checked_http_url(base_url or "https://generativelanguage.googleapis.com/v1beta")
+        path = _MODELS_SUFFIX_RE.sub("", parsed.path.rstrip("/"))
+        if not _VERSION_SEG_RE.search(path):
+            path = f"{path}/v1beta"
+        list_url = urlunsplit((parsed.scheme, parsed.netloc, f"{path}/models", "", ""))
+        headers: Dict[str, str] = {"Accept": "application/json", **custom_headers}
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+    else:
+        list_url = resolve_model_list_url(base_url, p)
+        headers = {"Accept": "application/json"}
+        if api_key and api_key.lower() != "none":
+            headers["Authorization"] = f"Bearer {api_key}"
+        if is_opencode_endpoint(base_url, p):
+            headers["User-Agent"] = GRAMMAFLOW_USER_AGENT
+        headers.update(custom_headers)
+
+    resp = requests.get(list_url, headers=headers, timeout=timeout_s, allow_redirects=False)
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError(f"Endpoint redirected ({resp.status_code}); check the API URL.")
+    if resp.status_code != 200:
+        if is_opencode_endpoint(base_url, p) and resp.status_code in (401, 403):
+            raise RuntimeError(describe_opencode_access_error(resp.status_code, resp.text))
+        raise RuntimeError(f"Model list HTTP {resp.status_code} ({list_url})")
+    return parse_discovered_models(resp.json())
 
 
 class GrammarEngine:
@@ -159,6 +348,7 @@ class GrammarEngine:
         self._lock = threading.Lock()
         self.stats = UsageStats()
         self._session = requests.Session()
+        self._opencode_session_id = hashlib.sha256(f"grammaflow-{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
 
     def clear_cache(self) -> None:
         with self._lock:
@@ -195,7 +385,9 @@ class GrammarEngine:
             )
 
         glossary_sig = ",".join(sorted(t.strip().lower() for t in (cfg.protected_terms or []) if t.strip()))
-        cache_key = (provider, model, base_url, active_mode, custom_clean, glossary_sig, cleaned)
+        hdr_items = sorted(cfg.get_custom_headers(provider).items())
+        hdr_sig = hashlib.sha256(json.dumps(hdr_items).encode("utf-8")).hexdigest()[:16] if hdr_items else ""
+        cache_key = (provider, model, base_url, hdr_sig, active_mode, custom_clean, glossary_sig, cleaned)
         if not bypass_cache:
             with self._lock:
                 hit = self._cache.get(cache_key)
@@ -225,7 +417,7 @@ class GrammarEngine:
                 res = self._check_gemini(cleaned, cfg, active_mode, custom_clean)
             elif provider == "ollama":
                 res = self._check_ollama(cleaned, cfg, active_mode, custom_clean)
-            elif provider in ("deepseek", "groq", "openrouter", "custom"):
+            elif provider in ("deepseek", "groq", "openrouter", "opencode_go", "custom"):
                 res = self._check_openai_compat(cleaned, cfg, active_mode, custom_clean)
             else:
                 raise ValueError(f"Unknown provider: {provider}")
@@ -438,23 +630,30 @@ class GrammarEngine:
             tokens_used=tokens,
         )
 
-    # --- Providers 4/5/6/7: DeepSeek, Groq, OpenRouter, Custom OpenAI-Compatible ---
+    # --- Providers 4/5/6/7/8: DeepSeek, Groq, OpenRouter, OpenCode Go, Custom OpenAI-Compatible ---
     def _check_openai_compat(
         self, text: str, cfg: AppConfig, mode: str, custom_instruction: str
     ) -> GrammarResult:
         provider = cfg.provider
         api_key = cfg.get_api_key(provider)
-        if not api_key and provider in ("deepseek", "groq", "openrouter"):
+        if not api_key and provider in ("deepseek", "groq", "openrouter", "opencode_go"):
             raise ValueError(f"Missing {provider.title()} API key. Add it in Settings.")
 
-        url = cfg.get_base_url(provider)
+        url = resolve_openai_chat_url(cfg.get_base_url(provider))
+        if not url:
+            raise ValueError(f"Missing {provider.title()} API endpoint URL.")
         model = cfg.get_model(provider)
-        headers = {"Content-Type": "application/json"}
-        if api_key:
+        opencode = is_opencode_endpoint(url, provider)
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if api_key and api_key.lower() != "none":
             headers["Authorization"] = f"Bearer {api_key}"
         if provider == "openrouter":
             headers["HTTP-Referer"] = "https://grammaflow.local"
             headers["X-Title"] = "GrammaFlow"
+        if opencode:
+            headers["User-Agent"] = GRAMMAFLOW_USER_AGENT
+            headers["x-opencode-session"] = self._opencode_session_id
+        headers.update(validate_custom_headers(cfg.get_custom_headers(provider)))
 
         user_prompt = _build_user_prompt(text, mode, cfg, custom_instruction)
         payload: Dict[str, Any] = {
@@ -468,11 +667,15 @@ class GrammarEngine:
         if provider in ("deepseek", "groq", "custom"):
             payload["response_format"] = {"type": "json_object"}
 
-        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            raise RuntimeError(f"{provider.title()} redirected ({resp.status_code}) — check the API URL.")
         if resp.status_code == 429:
             raise RuntimeError(f"{provider.title()} rate limit (429) — wait briefly or switch provider.")
         if resp.status_code != 200:
-            raise RuntimeError(f"{provider.title()} HTTP {resp.status_code}: {resp.text[:220]}")
+            if opencode and resp.status_code in (401, 403):
+                raise RuntimeError(describe_opencode_access_error(resp.status_code, resp.text))
+            raise RuntimeError(f"{provider.title()} HTTP {resp.status_code} ({url}): {resp.text[:200]}")
 
         body = resp.json()
         choices = body.get("choices") or []

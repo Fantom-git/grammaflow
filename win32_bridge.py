@@ -1082,20 +1082,12 @@ class GlobalInputWatcher:
 
 # --- Native Windows System Tray Icon ---
 def _generate_tray_ico(active: bool = True) -> Path:
-    """Create a crisp circular emerald/gray 'G' .ico file using Pillow."""
+    """Create a crisp active/paused GrammaFlow sparkle squircle tray icon."""
     tag = "active" if active else "paused"
     ico_path = Path(tempfile.gettempdir()) / f"grammaflow_tray_{tag}.ico"
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    bg = (16, 185, 129, 255) if active else (100, 116, 139, 255)
-    ring = (52, 211, 153, 255) if active else (148, 163, 184, 255)
-    draw.ellipse((4, 4, size - 4, size - 4), fill=bg, outline=ring, width=3)
-    draw.arc((16, 16, 48, 48), start=40, end=330, fill=(255, 255, 255, 255), width=6)
-    draw.line((33, 32, 47, 32), fill=(255, 255, 255, 255), width=6)
-    draw.line((45, 32, 45, 44), fill=(255, 255, 255, 255), width=5)
-    img.save(ico_path, format="ICO", sizes=[(32, 32), (16, 16)])
-    return ico_path
+    from make_icon import generate_tray_icon
+
+    return generate_tray_icon(ico_path, active=active)
 
 
 class SystemTrayIcon:

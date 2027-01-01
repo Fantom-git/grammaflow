@@ -874,9 +874,16 @@ class GrammaFlowApp:
         mode: str,
         cfg: AppConfig,
         callback: Callable[[GrammarResult], None],
+        custom_instruction: str = "",
     ) -> None:
         def _worker() -> None:
-            res = self.engine.check(text, cfg, mode=mode, bypass_cache=True)
+            res = self.engine.check(
+                text,
+                cfg,
+                mode=mode,
+                bypass_cache=True,
+                custom_instruction=custom_instruction,
+            )
             self._post_ui(lambda: callback(res))
 
         threading.Thread(target=_worker, daemon=True).start()

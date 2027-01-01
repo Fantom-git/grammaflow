@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List
 
 APP_NAME = "GrammaFlow"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.6.0"
 
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -64,11 +64,17 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
         "base_url": "http://localhost:11434/api/chat",
         "docs": "Requires Ollama running locally (ollama.com) — zero token cost.",
     },
+    "opencode_go": {
+        "label": "OpenCode Go (Subscription)",
+        "model": "deepseek-v4.1-flash",
+        "base_url": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        "docs": "OpenCode Go OpenAI-compatible API (auto-sends x-opencode-session).",
+    },
     "custom": {
         "label": "Custom OpenAI-Compatible API",
         "model": "deepseek-chat",
         "base_url": "https://api.deepseek.com/v1/chat/completions",
-        "docs": "Works with DeepSeek, LM Studio, vLLM, or any OpenAI-compatible API.",
+        "docs": "Works with DeepSeek, OpenCode Go, LM Studio, vLLM, or any OpenAI-compatible base URL.",
     },
 }
 
@@ -82,6 +88,7 @@ class AppConfig:
             "deepseek": "",
             "groq": "",
             "openrouter": "",
+            "opencode_go": "",
             "custom": "",
         }
     )
@@ -95,6 +102,7 @@ class AppConfig:
             k: v["base_url"] for k, v in PROVIDER_DEFAULTS.items()
         }
     )
+    custom_headers: Dict[str, Dict[str, str]] = field(default_factory=dict)
     default_mode: str = "fix"  # fix | formal | concise
     realtime_enabled: bool = True
     auto_expand_card: bool = True
@@ -122,6 +130,7 @@ class AppConfig:
             "deepseek": ["DEEPSEEK_API_KEY"],
             "groq": ["GROQ_API_KEY"],
             "openrouter": ["OPENROUTER_API_KEY"],
+            "opencode_go": ["OPENCODE_API_KEY", "OPEN_CODE_API_KEY"],
             "custom": ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"],
         }
         for env_name in env_map.get(p, []):
@@ -137,6 +146,13 @@ class AppConfig:
     def get_base_url(self, provider: str | None = None) -> str:
         p = provider or self.provider
         return self.base_urls.get(p, PROVIDER_DEFAULTS.get(p, {}).get("base_url", ""))
+
+    def get_custom_headers(self, provider: str | None = None) -> Dict[str, str]:
+        p = provider or self.provider
+        raw = self.custom_headers.get(p, {})
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
 
 
 def load_config(path: Path = CONFIG_PATH) -> AppConfig:
@@ -183,6 +199,13 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         if isinstance(raw.get(dict_field), dict):
             merged = getattr(cfg, dict_field)
             merged.update(raw[dict_field])
+
+    if isinstance(raw.get("custom_headers"), dict):
+        for p_id, hdrs in raw["custom_headers"].items():
+            if isinstance(hdrs, dict):
+                cfg.custom_headers[str(p_id)] = {
+                    str(k).strip(): str(v).strip() for k, v in hdrs.items() if str(k).strip()
+                }
 
     # Auto-migrate deprecated Gemini default model
     if cfg.models.get("gemini") in ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite"):
