@@ -17,8 +17,9 @@ from typing import Callable, Dict, Optional
 
 from ai_engine import GrammarEngine, GrammarResult
 from config import CONFIG_DIR, AppConfig, load_config, save_config
+from history_store import HistoryStore
 from text_utils import has_thai_script
-from ui import ACCENT, ERR, INS_FG, WARN, DashboardWindow, FloatingCard, FloatingPill
+from ui import DashboardWindow, FloatingCard, FloatingPill, get_theme, set_appearance
 from uia_watcher import (
     ReplaceOutcome,
     UIAFocusedText,
@@ -80,7 +81,9 @@ class GrammaFlowApp:
     def __init__(self, start_minimized: bool = False) -> None:
         enable_dpi_awareness()
         self.cfg: AppConfig = load_config()
+        set_appearance(self.cfg.appearance)
         self.engine = GrammarEngine()
+        self.history_store = HistoryStore()
 
         self._root = tk.Tk()
         if start_minimized:
@@ -91,27 +94,18 @@ class GrammaFlowApp:
         self._seq_lock = threading.Lock()
         self._latest_result: Optional[GrammarResult] = None
         self._latest_snapshot: Optional[TypingSnapshot] = None
+        self._latest_rule_note: str = ""
         self._last_dispatched: tuple[int, str, float] = (0, "", 0.0)
         self._last_undo: Optional[UndoEntry] = None
         self._spinner_job: Optional[str] = None
+        self._theme_poll_job: Optional[str] = None
 
         self._snooze_until: float = 0.0
         self._snooze_timer: Optional[threading.Timer] = None
         self._muted_apps_until: Dict[str, float] = {}
         self._dismissed_texts: set[str] = set()
 
-        self.pill = FloatingPill(self._root, on_click=self._on_pill_click)
-        self.card = FloatingCard(
-            self._root,
-            on_accept=self._on_accept_suggestion,
-            on_mode_change=self._on_card_mode_change,
-            on_custom_instruction=self._on_card_custom_instruction,
-            on_dismiss=self._on_dismiss_card,
-            on_mute_app=self._mute_app_1h,
-            on_snooze_30m=self._snooze_30m,
-            on_pause_realtime=self._pause_realtime_from_card,
-            on_open_settings=self.open_dashboard,
-        )
+        self._create_floating_ui()
         self.dashboard = DashboardWindow(
             self._root,
             cfg=self.cfg,
@@ -121,6 +115,9 @@ class GrammaFlowApp:
             on_toggle_startup=self._toggle_startup,
             is_startup_on=is_startup_enabled,
             get_stats=lambda: self.engine.stats,
+            history_store=self.history_store,
+            on_appearance_changed=self._on_appearance_changed,
+            on_presets_changed=self._on_presets_changed,
         )
 
         # Primary realtime watcher: Native Windows UI Automation (authoritative)
@@ -169,6 +166,56 @@ class GrammaFlowApp:
 
         # Main-thread UI queue poller (100% thread-safe in Tk 9)
         self._root.after(30, self._drain_ui_queue)
+        self._theme_poll_job = self._root.after(5000, self._poll_system_theme)
+
+    def _create_floating_ui(self) -> None:
+        self.pill = FloatingPill(self._root, on_click=self._on_pill_click)
+        self.card = FloatingCard(
+            self._root,
+            on_accept=self._on_accept_suggestion,
+            on_mode_change=self._on_card_mode_change,
+            on_custom_instruction=self._on_card_custom_instruction,
+            on_dismiss=self._on_dismiss_card,
+            on_mute_app=self._mute_app_1h,
+            on_snooze_30m=self._snooze_30m,
+            on_pause_realtime=self._pause_realtime_from_card,
+            on_open_settings=self.open_dashboard,
+            presets=self.cfg.get_card_presets(),
+        )
+
+    def _apply_theme_rebuild(self) -> None:
+        was_visible = self.dashboard.is_visible
+        self.pill.destroy()
+        self.card.destroy()
+        self._create_floating_ui()
+        self.dashboard.rebuild_theme(self._snooze_minutes_left())
+        if was_visible:
+            self.dashboard.show(self._snooze_minutes_left())
+
+    def _on_appearance_changed(self, appearance: str) -> None:
+        if set_appearance(appearance):
+            self._apply_theme_rebuild()
+            self._log(f"Appearance switched to {appearance}")
+
+    def _poll_system_theme(self) -> None:
+        if self.cfg.appearance == "system" and set_appearance("system"):
+            self._apply_theme_rebuild()
+        try:
+            self._theme_poll_job = self._root.after(5000, self._poll_system_theme)
+        except Exception:
+            self._theme_poll_job = None
+
+    def _on_presets_changed(self, presets: list) -> None:
+        self.card.set_presets(presets)
+
+    def _resolve_mode_for_snapshot(self, snap: TypingSnapshot, is_manual: bool = False) -> tuple[str, str]:
+        mode, matched = self.cfg.get_mode_for_app(snap.process_name)
+        if matched:
+            app_label = snap.process_name[:-4] if snap.process_name.lower().endswith(".exe") else snap.process_name
+            return mode, f"{app_label} rule"
+        if is_manual and has_thai_script(snap.text):
+            return "th_en", "TH→EN auto"
+        return mode, ""
 
     def _post_ui(self, fn: Callable[[], None]) -> None:
         self._ui_queue.put(fn)
@@ -266,7 +313,7 @@ class GrammaFlowApp:
             self.card.hide()
             self.pill.show(
                 f"⏸ Muted {short_name} (1h)",
-                color=WARN,
+                color=get_theme().warn,
                 popup_position=self.cfg.popup_position,
                 auto_hide_ms=2200,
             )
@@ -286,7 +333,7 @@ class GrammaFlowApp:
             self.dashboard.refresh_stats(self._snooze_minutes_left())
             self.pill.show(
                 f"⏸ Snoozed {minutes}m",
-                color=WARN,
+                color=get_theme().warn,
                 popup_position=self.cfg.popup_position,
                 auto_hide_ms=2000,
             )
@@ -308,7 +355,7 @@ class GrammaFlowApp:
             self.dashboard.refresh_stats(0)
             self.pill.show(
                 "● GrammaFlow resumed",
-                color=INS_FG,
+                color=get_theme().ins_fg,
                 popup_position=self.cfg.popup_position,
                 auto_hide_ms=2200,
             )
@@ -325,7 +372,7 @@ class GrammaFlowApp:
         self.dashboard.refresh_stats(0)
         self.pill.show(
             "⏸ Realtime Off (tray to resume)",
-            color=WARN,
+            color=get_theme().warn,
             popup_position=self.cfg.popup_position,
             auto_hide_ms=2400,
         )
@@ -337,6 +384,7 @@ class GrammaFlowApp:
         if cfg.realtime_enabled:
             self._cancel_snooze()
         save_config(cfg)
+        self.card.set_presets(cfg.get_card_presets())
         self.tray.update_state(self._is_realtime_active_now())
         self.dashboard.refresh_stats(self._snooze_minutes_left())
         self._log(
@@ -449,7 +497,10 @@ class GrammaFlowApp:
             backspace_count=0,
             can_replace=focused.can_replace,
         )
-        self._dispatch_check(snap, mode=self.cfg.default_mode, auto_replace=False, force_card=False, is_manual=False)
+        mode, rule_note = self._resolve_mode_for_snapshot(snap, is_manual=False)
+        self._dispatch_check(
+            snap, mode=mode, auto_replace=False, force_card=False, is_manual=False, rule_note=rule_note
+        )
 
     def _on_typing_pause(self, snap: TypingSnapshot) -> None:
         if snap.text.strip() in self._dismissed_texts:
@@ -459,7 +510,10 @@ class GrammaFlowApp:
             return
         if self._is_duplicate_dispatch(snap.hwnd, snap.text):
             return
-        self._dispatch_check(snap, mode=self.cfg.default_mode, auto_replace=False, force_card=False, is_manual=False)
+        mode, rule_note = self._resolve_mode_for_snapshot(snap, is_manual=False)
+        self._dispatch_check(
+            snap, mode=mode, auto_replace=False, force_card=False, is_manual=False, rule_note=rule_note
+        )
 
     def _capture_hotkey_snapshot(self) -> Optional[TypingSnapshot]:
         fg_hwnd, fg_proc, _ = get_foreground_info()
@@ -494,16 +548,17 @@ class GrammaFlowApp:
     def _on_hotkey_check(self) -> None:
         snap = self._capture_hotkey_snapshot()
         if snap is not None:
-            # Auto-route Thai text directly to TH→EN when explicitly invoked!
-            mode = "th_en" if has_thai_script(snap.text) else self.cfg.default_mode
+            mode, rule_note = self._resolve_mode_for_snapshot(snap, is_manual=True)
             self._log(f"Hotkey check ({snap.source}, mode={mode}, {len(snap.text.split())} words)...")
-            self._dispatch_check(snap, mode=mode, auto_replace=False, force_card=True, is_manual=True)
+            self._dispatch_check(
+                snap, mode=mode, auto_replace=False, force_card=True, is_manual=True, rule_note=rule_note
+            )
             return
 
         self._post_ui(
             lambda: self.pill.show(
                 "Click a text box or highlight text first",
-                color=WARN,
+                color=get_theme().warn,
                 popup_position=self.cfg.popup_position,
                 auto_hide_ms=2200,
             )
@@ -515,7 +570,7 @@ class GrammaFlowApp:
             self._post_ui(
                 lambda: self.pill.show(
                     "Clipboard is empty",
-                    color=WARN,
+                    color=get_theme().warn,
                     popup_position=self.cfg.popup_position,
                     auto_hide_ms=1800,
                 )
@@ -549,6 +604,7 @@ class GrammaFlowApp:
         is_manual: bool = False,
         custom_instruction: str = "",
         input_override: Optional[str] = None,
+        rule_note: str = "",
     ) -> None:
         seq = self._next_seq()
         notif_mode = (self.cfg.notification_mode or "balanced").lower()
@@ -561,7 +617,7 @@ class GrammaFlowApp:
             if is_manual or notif_mode == "verbose":
                 self.pill.show(
                     "Checking...",
-                    color=WARN,
+                    color=get_theme().warn,
                     popup_position=self.cfg.popup_position,
                     target_hwnd=snap.hwnd,
                 )
@@ -572,7 +628,7 @@ class GrammaFlowApp:
                     if self._is_current_seq(seq) and self._is_realtime_active_now():
                         self.pill.show(
                             "Checking...",
-                            color=WARN,
+                            color=get_theme().warn,
                             popup_position=self.cfg.popup_position,
                             target_hwnd=snap.hwnd,
                         )
@@ -601,9 +657,17 @@ class GrammaFlowApp:
             if res.error:
                 self._log(f"Check error ({res.provider}): {res.error[:120]}")
             elif res.has_issues:
-                self._log(f"Fix ready ({res.provider}, {res.latency_ms}ms)")
+                fb_note = f", fallback from {res.fallback_from}" if res.fallback_from else ""
+                self._log(f"Fix ready ({res.provider}{fb_note}, {res.latency_ms}ms)")
             else:
                 self._log(f"No grammar issues ({res.provider}, {res.latency_ms}ms)")
+
+            if self.cfg.save_history and res.has_issues and not res.error:
+                self.history_store.add(
+                    res,
+                    process_name=snap.process_name,
+                    max_entries=self.cfg.history_max_entries,
+                )
 
             def _apply() -> None:
                 self._cancel_spinner_job()
@@ -613,19 +677,21 @@ class GrammaFlowApp:
                 if not is_manual and not self._is_realtime_active_now():
                     return
 
+                th = get_theme()
                 self._latest_result = res
                 self._latest_snapshot = snap
+                self._latest_rule_note = rule_note
                 self.dashboard.refresh_stats(self._snooze_minutes_left())
-                self.dashboard.add_history_entry(res)
+                self.dashboard.add_history_entry(res, process_name=snap.process_name)
 
                 if res.error:
                     if force_card or is_manual:
                         self.pill.hide()
-                        self.card.show_result(res, snap, self.cfg.popup_position)
+                        self.card.show_result(res, snap, self.cfg.popup_position, rule_note=rule_note)
                     else:
                         self.pill.show(
                             "Check error — click",
-                            color=ERR,
+                            color=th.err,
                             popup_position=self.cfg.popup_position,
                             target_hwnd=snap.hwnd,
                             auto_hide_ms=5000,
@@ -639,11 +705,11 @@ class GrammaFlowApp:
                 if not res.has_issues:
                     if force_card:
                         self.pill.hide()
-                        self.card.show_result(res, snap, self.cfg.popup_position)
+                        self.card.show_result(res, snap, self.cfg.popup_position, rule_note=rule_note)
                     elif is_manual or notif_mode == "verbose":
                         self.pill.show(
-                            "✓ Looks good",
-                            color=INS_FG,
+                            "Looks good",
+                            color=th.ins_fg,
                             popup_position=self.cfg.popup_position,
                             target_hwnd=snap.hwnd,
                             auto_hide_ms=1600,
@@ -656,18 +722,18 @@ class GrammaFlowApp:
                 # Issues found!
                 if not is_manual and notif_mode == "silent":
                     self.pill.show(
-                        "✦ Fix available",
-                        color=ACCENT,
+                        "Fix available",
+                        color=th.accent,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                     )
                 elif force_card or self.cfg.auto_expand_card:
                     self.pill.hide()
-                    self.card.show_result(res, snap, self.cfg.popup_position)
+                    self.card.show_result(res, snap, self.cfg.popup_position, rule_note=rule_note)
                 else:
                     self.pill.show(
-                        "✦ Fix available",
-                        color=ACCENT,
+                        "Fix available",
+                        color=th.accent,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                     )
@@ -683,6 +749,7 @@ class GrammaFlowApp:
                 self._latest_result,
                 self._latest_snapshot,
                 self.cfg.popup_position,
+                rule_note=self._latest_rule_note,
             )
         else:
             self.open_dashboard()
@@ -726,8 +793,8 @@ class GrammaFlowApp:
         if snap.source == "clipboard" or not snap.hwnd:
             set_clipboard_text(result.corrected)
             self.pill.show(
-                "✓ Copied clean text to clipboard",
-                color=INS_FG,
+                "Copied clean text to clipboard",
+                color=get_theme().ins_fg,
                 popup_position=self.cfg.popup_position,
                 auto_hide_ms=2200,
             )
@@ -762,8 +829,8 @@ class GrammaFlowApp:
                     )
                     self._log(f"Replaced text in {snap.process_name or 'app'} (Ctrl+Alt+Z to Undo)")
                     self.pill.show(
-                        "✓ Replaced · Click or Ctrl+Alt+Z to Undo",
-                        color=INS_FG,
+                        "Replaced · Click or Ctrl+Alt+Z to Undo",
+                        color=get_theme().ins_fg,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                         auto_hide_ms=4500,
@@ -772,8 +839,8 @@ class GrammaFlowApp:
                 elif outcome.reason == "text_changed":
                     self._log("Skipped replace: text changed while waiting")
                     self.pill.show(
-                        "⚠ Text changed — recheck or Copy",
-                        color=WARN,
+                        "Text changed — recheck or Copy",
+                        color=get_theme().warn,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                         auto_hide_ms=3200,
@@ -781,8 +848,8 @@ class GrammaFlowApp:
                 elif outcome.reason == "truncated":
                     self._log("Skipped replace: paragraph too long — use Copy")
                     self.pill.show(
-                        "⚠ Long paragraph — click Copy instead",
-                        color=WARN,
+                        "Long paragraph — click Copy instead",
+                        color=get_theme().warn,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                         auto_hide_ms=3200,
@@ -790,8 +857,8 @@ class GrammaFlowApp:
                 else:
                     self._log(f"Replace could not complete ({outcome.reason})")
                     self.pill.show(
-                        "⚠ Could not replace — click Copy",
-                        color=WARN,
+                        "Could not replace — click Copy",
+                        color=get_theme().warn,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=snap.hwnd,
                         auto_hide_ms=3000,
@@ -807,7 +874,7 @@ class GrammaFlowApp:
             self._post_ui(
                 lambda: self.pill.show(
                     "Nothing to undo",
-                    color=WARN,
+                    color=get_theme().warn,
                     popup_position=self.cfg.popup_position,
                     auto_hide_ms=1600,
                 )
@@ -839,8 +906,8 @@ class GrammaFlowApp:
                     self._last_undo = None
                     self._log(f"Undid last replacement in {entry.process_name or 'app'}")
                     self.pill.show(
-                        "↺ Undone — original restored",
-                        color=ACCENT,
+                        "Undone — original restored",
+                        color=get_theme().accent,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=entry.hwnd,
                         auto_hide_ms=2200,
@@ -848,8 +915,8 @@ class GrammaFlowApp:
                 else:
                     self._log(f"Undo skipped ({outcome.reason}): target text already changed")
                     self.pill.show(
-                        "⚠ Cannot undo — text was edited",
-                        color=WARN,
+                        "Cannot undo — text was edited",
+                        color=get_theme().warn,
                         popup_position=self.cfg.popup_position,
                         target_hwnd=entry.hwnd,
                         auto_hide_ms=2600,
@@ -874,9 +941,16 @@ class GrammaFlowApp:
         mode: str,
         cfg: AppConfig,
         callback: Callable[[GrammarResult], None],
+        custom_instruction: str = "",
     ) -> None:
         def _worker() -> None:
-            res = self.engine.check(text, cfg, mode=mode, bypass_cache=True)
+            res = self.engine.check(
+                text,
+                cfg,
+                mode=mode,
+                bypass_cache=True,
+                custom_instruction=custom_instruction,
+            )
             self._post_ui(lambda: callback(res))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -895,9 +969,15 @@ class GrammaFlowApp:
             self._root.mainloop()
         finally:
             self._cancel_snooze()
+            if self._theme_poll_job is not None:
+                try:
+                    self._root.after_cancel(self._theme_poll_job)
+                except Exception:
+                    pass
             self.uia_watcher.stop()
             self.watcher.stop()
             self.tray.stop()
+            self.history_store.close()
             try:
                 if PID_FILE.exists() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
                     PID_FILE.unlink()
@@ -908,9 +988,15 @@ class GrammaFlowApp:
         def _shutdown() -> None:
             self._cancel_snooze()
             self._cancel_spinner_job()
+            if self._theme_poll_job is not None:
+                try:
+                    self._root.after_cancel(self._theme_poll_job)
+                except Exception:
+                    pass
             self.uia_watcher.stop()
             self.watcher.stop()
             self.tray.stop()
+            self.history_store.close()
             self._root.quit()
             self._root.destroy()
 

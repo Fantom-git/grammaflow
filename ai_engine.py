@@ -3,18 +3,31 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from config import AppConfig
+from config import APP_NAME, APP_VERSION, PROVIDER_DEFAULTS, AppConfig
 from text_utils import detect_number_changes
+
+GRAMMAFLOW_USER_AGENT = f"{APP_NAME}/{APP_VERSION}"
+_OPENCODE_PROVIDER_IDS = frozenset({"opencode", "zen", "opencode-go", "opencode_go"})
+_RESERVED_HEADERS = frozenset({"host", "content-length", "connection", "transfer-encoding"})
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_NON_CHAT_MODEL_TYPES = frozenset({"embedding", "embeddings", "image", "audio", "rerank", "moderation"})
+_API_SUFFIX_RE = re.compile(r"/(?:chat/completions|completions|responses|messages)$", re.IGNORECASE)
+_MODELS_SUFFIX_RE = re.compile(r"/models(?:/.*)?$", re.IGNORECASE)
+_VERSION_SEG_RE = re.compile(r"(?:^|/)v\d+(?:beta\d*)?(?:/|$)", re.IGNORECASE)
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 MODE_INSTRUCTIONS: Dict[str, str] = {
     "fix": (
@@ -52,6 +65,36 @@ SYSTEM_PROMPT = (
 )
 
 
+class _ProviderRequestError(RuntimeError):
+    """Structured provider error carrying retry/fallback classification."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        transient: bool = False,
+        retry_after_s: Optional[float] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.transient = transient
+        self.retry_after_s = retry_after_s
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return max(0.0, min(val, 5.0))
+    except ValueError:
+        return None
+
+
 @dataclass
 class GrammarResult:
     original: str
@@ -67,6 +110,8 @@ class GrammarResult:
     error: str = ""
     warning: str = ""
     custom_instruction: str = ""
+    fallback_from: str = ""
+    attempts: int = 1
 
 
 @dataclass
@@ -126,7 +171,6 @@ def _build_user_prompt(text: str, mode: str, cfg: AppConfig, custom_instruction:
     else:
         header = f"Mode: {mode.upper()} — {MODE_INSTRUCTIONS[mode]}"
 
-    # Inject only relevant protected terms to keep prompts short & fast
     matched_terms = [
         t.strip()
         for t in (cfg.protected_terms or [])
@@ -138,31 +182,258 @@ def _build_user_prompt(text: str, mode: str, cfg: AppConfig, custom_instruction:
     return f"{header}\n\nText:\n{text}"
 
 
+def checked_http_url(raw_url: str) -> Any:
+    """Validate an HTTP(S) URL without embedded credentials and strip fragments."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("API endpoint URL is empty.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Use an HTTP(S) API endpoint URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Use an HTTP(S) URL without embedded credentials.")
+    return parsed._replace(fragment="")
+
+
+def resolve_openai_endpoint(raw_url: str, endpoint: str = "chat/completions") -> str:
+    """Normalize an OpenAI-compatible URL, preserving provider prefixes and ensuring /v1."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = checked_http_url(cleaned)
+    path = parsed.path.rstrip("/")
+    path = _API_SUFFIX_RE.sub("", path)
+    path = _MODELS_SUFFIX_RE.sub("", path)
+    if not _VERSION_SEG_RE.search(path):
+        path = f"{path}/v1"
+    new_path = f"{path}/{endpoint.lstrip('/')}"
+    query = "" if endpoint == "models" else parsed.query
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, query, ""))
+
+
+def resolve_openai_chat_url(raw_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL or full URL to its /chat/completions endpoint."""
+    return resolve_openai_endpoint(raw_url, "chat/completions")
+
+
+def is_opencode_endpoint(api_url: str, provider: str = "") -> bool:
+    """Explicit OpenCode presets may use a gateway; auto-detection requires exact official origin."""
+    if (provider or "").lower() in _OPENCODE_PROVIDER_IDS:
+        return True
+    try:
+        parsed = checked_http_url(api_url)
+    except ValueError:
+        return False
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return origin == "https://opencode.ai" and bool(re.match(r"^/(?:inference|zen)(?:/|$)", parsed.path, re.IGNORECASE))
+
+
+def resolve_model_list_url(api_url: str, provider: str = "") -> str:
+    """Derive the model discovery URL for Ollama, Gemini, OpenAI-compatible, and OpenCode endpoints."""
+    p = (provider or "").strip().lower()
+    cleaned = (api_url or "").strip()
+    if p == "ollama":
+        parsed = checked_http_url(cleaned or "http://localhost:11434/api/chat")
+        base_path = re.sub(r"/api(?:/.*)?$", "", parsed.path.rstrip("/"))
+        return urlunsplit((parsed.scheme, parsed.netloc, f"{base_path}/api/tags", "", ""))
+    if p == "gemini":
+        parsed = checked_http_url(cleaned or "https://generativelanguage.googleapis.com/v1beta")
+        path = re.sub(r"/models(?:/.*)?$", "", parsed.path.rstrip("/"))
+        return urlunsplit((parsed.scheme, parsed.netloc, f"{path}/models", "", ""))
+    parsed = checked_http_url(cleaned)
+    if is_opencode_endpoint(cleaned, p):
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        if origin == "https://opencode.ai":
+            legacy = bool(re.match(r"^/zen(?:/|$)", parsed.path, re.IGNORECASE))
+            is_go = bool(re.match(r"^/(?:zen|inference)/go(?:/|$)", parsed.path, re.IGNORECASE)) or (
+                p in ("opencode-go", "opencode_go")
+            )
+            new_path = f"/{'zen' if legacy else 'inference'}{'/go' if is_go else ''}/v1/models"
+            return urlunsplit((parsed.scheme, parsed.netloc, new_path, "", ""))
+    return resolve_openai_endpoint(cleaned, "models")
+
+
+def describe_opencode_access_error(status: int, body: str = "") -> str:
+    """Classify OpenCode auth/access errors without echoing credentials or full bodies."""
+    if status == 403 and re.search(r"free tier can only be used from within opencode", body or "", re.IGNORECASE):
+        return (
+            "OpenCode restricts this free model to its own client (HTTP 403). "
+            "Choose a model available to external clients through the OpenCode API."
+        )
+    if status == 401:
+        return (
+            "OpenCode authentication rejected (HTTP 401). Add a valid OpenCode API key "
+            "for paid/Go models."
+        )
+    return (
+        f"OpenCode denied access (HTTP {status}). Check the model name, API key, "
+        "or Go subscription."
+    )
+
+
+def validate_custom_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Validate optional custom HTTP headers, rejecting reserved or malformed entries."""
+    clean: Dict[str, str] = {}
+    if not headers:
+        return clean
+    for raw_key, raw_val in headers.items():
+        key = str(raw_key).strip()
+        val = str(raw_val).strip()
+        if not key or not _HEADER_NAME_RE.match(key):
+            raise ValueError(f"Invalid HTTP header name: {key!r}")
+        if key.lower() in _RESERVED_HEADERS:
+            raise ValueError(f"Reserved HTTP header is not allowed: {key}")
+        if "\r" in val or "\n" in val or "\x00" in val:
+            raise ValueError(f"Invalid control character in header value: {key}")
+        clean[key] = val
+    return clean
+
+
+def parse_discovered_models(data: Any) -> List[str]:
+    """Parse model IDs from OpenAI-style /models payloads, excluding non-chat models."""
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("data")
+        if not isinstance(items, list):
+            items = data.get("models")
+        if not isinstance(items, list) and isinstance(data.get("output"), dict):
+            items = data["output"].get("models")
+    else:
+        raise ValueError("Provider did not return a JSON model list.")
+    if not isinstance(items, list):
+        raise ValueError("Provider response has no model list.")
+
+    seen = set()
+    result: List[str] = []
+    for item in items:
+        if isinstance(item, str):
+            model_id = re.sub(r"^models/", "", item.strip())
+        elif isinstance(item, dict):
+            item_type = str(item.get("type", "")).lower()
+            if item_type in _NON_CHAT_MODEL_TYPES:
+                continue
+            arch = item.get("architecture")
+            if isinstance(arch, dict):
+                out_mods = arch.get("output_modalities")
+                if isinstance(out_mods, list) and "text" not in out_mods:
+                    continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            model_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            model_id = re.sub(r"^models/", "", model_id)
+        else:
+            continue
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        result.append(model_id)
+    return result
+
+
 def list_ollama_models(base_url: str = "http://localhost:11434/api/chat", timeout_s: float = 3.0) -> List[str]:
-    """Query local Ollama /api/tags to discover installed models."""
-    root = base_url.split("/api/")[0].rstrip("/") if "/api/" in base_url else base_url.rstrip("/")
-    tags_url = f"{root}/api/tags"
+    """Query a local Ollama server for installed models."""
+    tags_url = resolve_model_list_url(base_url, "ollama")
     resp = requests.get(tags_url, timeout=timeout_s)
     if resp.status_code != 200:
         raise RuntimeError(f"Ollama HTTP {resp.status_code}")
-    models = resp.json().get("models") or []
-    return [str(m.get("name", "")).strip() for m in models if m.get("name")]
+    return parse_discovered_models(resp.json())
+
+
+def discover_provider_models(
+    cfg: AppConfig,
+    provider: Optional[str] = None,
+    timeout_s: float = 8.0,
+) -> List[str]:
+    """Discover available chat models across Ollama, Gemini, OpenCode Go, and OpenAI-compat APIs."""
+    p = (provider or cfg.provider).strip().lower()
+    base_url = cfg.get_base_url(p)
+    if p == "languagetool":
+        return ["auto"]
+    if p == "ollama":
+        return list_ollama_models(base_url or "http://localhost:11434/api/chat", timeout_s=min(timeout_s, 5.0))
+
+    list_url = resolve_model_list_url(base_url, p)
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    api_key = cfg.get_api_key(p)
+    if p == "gemini":
+        if not api_key:
+            raise ValueError("Add your Gemini API key before detecting models.")
+        sep = "&" if "?" in list_url else "?"
+        list_url = f"{list_url}{sep}key={api_key}"
+    else:
+        if api_key and api_key.lower() != "none":
+            headers["Authorization"] = f"Bearer {api_key}"
+        if is_opencode_endpoint(base_url, p):
+            headers["User-Agent"] = GRAMMAFLOW_USER_AGENT
+            headers["x-opencode-session"] = hashlib.sha256(
+                f"grammaflow-discover-{uuid.uuid4().hex}".encode("utf-8")
+            ).hexdigest()
+        headers.update(validate_custom_headers(cfg.get_custom_headers(p)))
+
+    resp = requests.get(list_url, headers=headers, timeout=timeout_s, allow_redirects=False)
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError(f"Endpoint redirected ({resp.status_code}); check the API URL.")
+    if resp.status_code != 200:
+        if is_opencode_endpoint(base_url, p) and resp.status_code in (401, 403):
+            raise RuntimeError(describe_opencode_access_error(resp.status_code, resp.text))
+        raise RuntimeError(f"Model list HTTP {resp.status_code} ({list_url})")
+    return parse_discovered_models(resp.json())
 
 
 class GrammarEngine:
-    """Thread-safe multi-provider grammar & rewriting engine with LRU caching."""
+    """Thread-safe multi-provider grammar & rewriting engine with LRU cache, retry & fallback."""
 
-    def __init__(self, max_cache: int = 256, timeout_s: float = 20.0) -> None:
+    def __init__(
+        self,
+        max_cache: int = 256,
+        timeout_s: float = 20.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._cache: OrderedDict[Tuple[str, ...], GrammarResult] = OrderedDict()
         self._max_cache = max_cache
         self._timeout_s = timeout_s
+        self._sleep_fn = sleep_fn
         self._lock = threading.Lock()
         self.stats = UsageStats()
         self._session = requests.Session()
+        self._opencode_session_id = hashlib.sha256(f"grammaflow-{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+
+    def _build_provider_chain(self, cfg: AppConfig) -> List[str]:
+        primary = cfg.provider
+        chain = [primary]
+        for fb in cfg.fallback_providers or []:
+            fb_id = str(fb).strip()
+            if not fb_id or fb_id == primary or fb_id not in PROVIDER_DEFAULTS:
+                continue
+            if fb_id in chain:
+                continue
+            if cfg.has_usable_credentials(fb_id):
+                chain.append(fb_id)
+        return chain
+
+    def _call_single_provider(
+        self,
+        provider: str,
+        cleaned: str,
+        cfg: AppConfig,
+        active_mode: str,
+        custom_clean: str,
+    ) -> GrammarResult:
+        if provider == "languagetool":
+            return self._check_languagetool(cleaned, cfg, active_mode, custom_clean)
+        if provider == "gemini":
+            return self._check_gemini(cleaned, cfg, active_mode, custom_clean)
+        if provider == "ollama":
+            return self._check_ollama(cleaned, cfg, active_mode, custom_clean)
+        if provider in ("deepseek", "groq", "openrouter", "opencode_go", "custom"):
+            return self._check_openai_compat(provider, cleaned, cfg, active_mode, custom_clean)
+        raise ValueError(f"Unknown provider: {provider}")
 
     def check(
         self,
@@ -178,9 +449,9 @@ class GrammarEngine:
             active_mode = "fix"
         custom_clean = custom_instruction.strip()
 
-        provider = cfg.provider
-        model = cfg.get_model(provider)
-        base_url = cfg.get_base_url(provider)
+        primary_provider = cfg.provider
+        primary_model = cfg.get_model(primary_provider)
+        primary_url = cfg.get_base_url(primary_provider)
 
         if not cleaned:
             return GrammarResult(
@@ -188,14 +459,27 @@ class GrammarEngine:
                 corrected=text,
                 has_issues=False,
                 summary="Nothing to check.",
-                provider=provider,
-                model=model,
+                provider=primary_provider,
+                model=primary_model,
                 mode=active_mode,
                 custom_instruction=custom_clean,
             )
 
         glossary_sig = ",".join(sorted(t.strip().lower() for t in (cfg.protected_terms or []) if t.strip()))
-        cache_key = (provider, model, base_url, active_mode, custom_clean, glossary_sig, cleaned)
+        hdr_items = sorted(cfg.get_custom_headers(primary_provider).items())
+        hdr_sig = hashlib.sha256(json.dumps(hdr_items).encode("utf-8")).hexdigest()[:16] if hdr_items else ""
+        fb_sig = ",".join(cfg.fallback_providers or [])
+        cache_key = (
+            primary_provider,
+            primary_model,
+            primary_url,
+            hdr_sig,
+            fb_sig,
+            active_mode,
+            custom_clean,
+            glossary_sig,
+            cleaned,
+        )
         if not bypass_cache:
             with self._lock:
                 hit = self._cache.get(cache_key)
@@ -215,61 +499,84 @@ class GrammarEngine:
                         cached=True,
                         warning=hit.warning,
                         custom_instruction=custom_clean,
+                        fallback_from=hit.fallback_from,
+                        attempts=1,
                     )
 
         t0 = time.perf_counter()
-        try:
-            if provider == "languagetool":
-                res = self._check_languagetool(cleaned, cfg, active_mode, custom_clean)
-            elif provider == "gemini":
-                res = self._check_gemini(cleaned, cfg, active_mode, custom_clean)
-            elif provider == "ollama":
-                res = self._check_ollama(cleaned, cfg, active_mode, custom_clean)
-            elif provider in ("deepseek", "groq", "openrouter", "custom"):
-                res = self._check_openai_compat(cleaned, cfg, active_mode, custom_clean)
-            else:
-                raise ValueError(f"Unknown provider: {provider}")
-        except requests.Timeout:
+        chain = self._build_provider_chain(cfg)
+        max_retries = max(0, min(3, int(getattr(cfg, "retry_count", 1) or 0)))
+        base_backoff_s = max(0.2, min(3.0, int(getattr(cfg, "retry_backoff_ms", 600) or 600) / 1000.0))
+
+        res: Optional[GrammarResult] = None
+        active_provider = primary_provider
+        total_attempts = 0
+        last_error = ""
+
+        for p_idx, candidate in enumerate(chain):
+            max_tries = 1 + max_retries
+            for attempt in range(max_tries):
+                total_attempts += 1
+                try:
+                    res = self._call_single_provider(candidate, cleaned, cfg, active_mode, custom_clean)
+                    active_provider = candidate
+                    break
+                except requests.Timeout:
+                    last_error = f"Request timed out after {int(self._timeout_s)}s."
+                    if attempt < max_tries - 1:
+                        self._sleep_fn(min(base_backoff_s * (2 ** attempt), 3.0))
+                        continue
+                except requests.ConnectionError as exc:
+                    last_error = f"{candidate} connection error: {exc}"
+                    if attempt < max_tries - 1:
+                        self._sleep_fn(min(base_backoff_s * (2 ** attempt), 3.0))
+                        continue
+                except _ProviderRequestError as exc:
+                    last_error = str(exc)
+                    if exc.transient and attempt < max_tries - 1:
+                        wait_s = exc.retry_after_s if exc.retry_after_s is not None else base_backoff_s * (2 ** attempt)
+                        self._sleep_fn(min(max(wait_s, 0.0), 3.0))
+                        continue
+                    break
+                except Exception as exc:
+                    last_error = str(exc)
+                    break
+            if res is not None:
+                break
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if res is None:
             return GrammarResult(
                 original=cleaned,
                 corrected=cleaned,
                 has_issues=False,
-                provider=provider,
-                model=model,
+                provider=chain[-1] if chain else primary_provider,
+                model=cfg.get_model(chain[-1] if chain else primary_provider),
                 mode=active_mode,
-                latency_ms=int((time.perf_counter() - t0) * 1000),
-                error=f"Request timed out after {int(self._timeout_s)}s.",
+                latency_ms=latency_ms,
+                error=last_error or "Grammar check failed.",
                 custom_instruction=custom_clean,
-            )
-        except Exception as exc:
-            return GrammarResult(
-                original=cleaned,
-                corrected=cleaned,
-                has_issues=False,
-                provider=provider,
-                model=model,
-                mode=active_mode,
-                latency_ms=int((time.perf_counter() - t0) * 1000),
-                error=str(exc),
-                custom_instruction=custom_clean,
+                attempts=max(1, total_attempts),
             )
 
-        res.latency_ms = int((time.perf_counter() - t0) * 1000)
-        res.provider = provider
-        res.model = model
+        res.latency_ms = latency_ms
+        res.provider = active_provider
+        res.model = cfg.get_model(active_provider)
         res.mode = active_mode
         res.custom_instruction = custom_clean
+        res.attempts = max(1, total_attempts)
+        res.fallback_from = primary_provider if active_provider != primary_provider else ""
 
         if res.corrected.strip() == cleaned or not res.corrected.strip():
             res.has_issues = False
             res.corrected = cleaned
 
-        # Deterministic numerical/dosage safety check
+        # Deterministic numerical/dosage safety check (plain text — vector icon lives in UI)
         if res.has_issues and not res.error:
             mismatches = detect_number_changes(cleaned, res.corrected)
             if mismatches:
                 preview = ", ".join(f"{a} → {b}" for a, b in mismatches[:3])
-                res.warning = f"⚠ Number/dose changed ({preview}) — verify before accepting!"
+                res.warning = f"Number/dose changed ({preview}) — verify before accepting."
 
         with self._lock:
             self.stats.total_requests += 1
@@ -297,9 +604,18 @@ class GrammarEngine:
             timeout=self._timeout_s,
         )
         if resp.status_code == 429:
-            raise RuntimeError("LanguageTool rate limit (429) — wait a moment or switch to Ollama/DeepSeek.")
+            raise _ProviderRequestError(
+                "LanguageTool rate limit (429) — wait a moment or switch to Ollama/DeepSeek.",
+                status_code=429,
+                transient=True,
+                retry_after_s=_parse_retry_after(getattr(resp, "headers", None)),
+            )
         if resp.status_code != 200:
-            raise RuntimeError(f"LanguageTool HTTP {resp.status_code}: {resp.text[:160]}")
+            raise _ProviderRequestError(
+                f"LanguageTool HTTP {resp.status_code}: {resp.text[:160]}",
+                status_code=resp.status_code,
+                transient=resp.status_code in _TRANSIENT_HTTP_STATUSES,
+            )
         data = resp.json()
         matches = data.get("matches", [])
         if not matches:
@@ -368,9 +684,18 @@ class GrammarEngine:
         }
         resp = self._session.post(url, json=payload, timeout=self._timeout_s)
         if resp.status_code == 429:
-            raise RuntimeError("Gemini rate limit (429) — try DeepSeek or local Ollama for unlimited pings.")
+            raise _ProviderRequestError(
+                "Gemini rate limit (429) — try DeepSeek or local Ollama for unlimited pings.",
+                status_code=429,
+                transient=True,
+                retry_after_s=_parse_retry_after(getattr(resp, "headers", None)),
+            )
         if resp.status_code != 200:
-            raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:220]}")
+            raise _ProviderRequestError(
+                f"Gemini HTTP {resp.status_code}: {resp.text[:220]}",
+                status_code=resp.status_code,
+                transient=resp.status_code in _TRANSIENT_HTTP_STATUSES,
+            )
 
         body = resp.json()
         candidates = body.get("candidates") or []
@@ -417,11 +742,17 @@ class GrammarEngine:
         }
         resp = self._session.post(url, json=payload, timeout=self._timeout_s)
         if resp.status_code == 404:
-            raise RuntimeError(
-                f"Ollama model '{model}' not found. Click 'Detect Models' or run 'ollama pull {model}'."
+            raise _ProviderRequestError(
+                f"Ollama model '{model}' not found. Click 'Detect Models' or run 'ollama pull {model}'.",
+                status_code=404,
+                transient=False,
             )
         if resp.status_code != 200:
-            raise RuntimeError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
+            raise _ProviderRequestError(
+                f"Ollama HTTP {resp.status_code}: {resp.text[:200]}",
+                status_code=resp.status_code,
+                transient=resp.status_code in _TRANSIENT_HTTP_STATUSES,
+            )
 
         body = resp.json()
         raw_text = body.get("message", {}).get("content", "")
@@ -438,23 +769,29 @@ class GrammarEngine:
             tokens_used=tokens,
         )
 
-    # --- Providers 4/5/6/7: DeepSeek, Groq, OpenRouter, Custom OpenAI-Compatible ---
+    # --- Providers 4/5/6/7/8: DeepSeek, Groq, OpenRouter, OpenCode Go, Custom OpenAI-Compatible ---
     def _check_openai_compat(
-        self, text: str, cfg: AppConfig, mode: str, custom_instruction: str
+        self, provider: str, text: str, cfg: AppConfig, mode: str, custom_instruction: str
     ) -> GrammarResult:
-        provider = cfg.provider
         api_key = cfg.get_api_key(provider)
-        if not api_key and provider in ("deepseek", "groq", "openrouter"):
+        if not api_key and provider in ("deepseek", "groq", "openrouter", "opencode_go"):
             raise ValueError(f"Missing {provider.title()} API key. Add it in Settings.")
 
-        url = cfg.get_base_url(provider)
+        url = resolve_openai_chat_url(cfg.get_base_url(provider))
+        if not url:
+            raise ValueError(f"Missing {provider.title()} API endpoint URL.")
         model = cfg.get_model(provider)
-        headers = {"Content-Type": "application/json"}
-        if api_key:
+        opencode = is_opencode_endpoint(url, provider)
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if api_key and api_key.lower() != "none":
             headers["Authorization"] = f"Bearer {api_key}"
         if provider == "openrouter":
             headers["HTTP-Referer"] = "https://grammaflow.local"
             headers["X-Title"] = "GrammaFlow"
+        if opencode:
+            headers["User-Agent"] = GRAMMAFLOW_USER_AGENT
+            headers["x-opencode-session"] = self._opencode_session_id
+        headers.update(validate_custom_headers(cfg.get_custom_headers(provider)))
 
         user_prompt = _build_user_prompt(text, mode, cfg, custom_instruction)
         payload: Dict[str, Any] = {
@@ -468,11 +805,32 @@ class GrammarEngine:
         if provider in ("deepseek", "groq", "custom"):
             payload["response_format"] = {"type": "json_object"}
 
-        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+        resp = self._session.post(url, headers=headers, json=payload, timeout=self._timeout_s, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            raise _ProviderRequestError(
+                f"{provider.title()} redirected ({resp.status_code}) — check the API URL.",
+                status_code=resp.status_code,
+                transient=False,
+            )
         if resp.status_code == 429:
-            raise RuntimeError(f"{provider.title()} rate limit (429) — wait briefly or switch provider.")
+            raise _ProviderRequestError(
+                f"{provider.title()} rate limit (429) — wait briefly or switch provider.",
+                status_code=429,
+                transient=True,
+                retry_after_s=_parse_retry_after(getattr(resp, "headers", None)),
+            )
         if resp.status_code != 200:
-            raise RuntimeError(f"{provider.title()} HTTP {resp.status_code}: {resp.text[:220]}")
+            if opencode and resp.status_code in (401, 403):
+                raise _ProviderRequestError(
+                    describe_opencode_access_error(resp.status_code, resp.text),
+                    status_code=resp.status_code,
+                    transient=False,
+                )
+            raise _ProviderRequestError(
+                f"{provider.title()} HTTP {resp.status_code} ({url}): {resp.text[:200]}",
+                status_code=resp.status_code,
+                transient=resp.status_code in _TRANSIENT_HTTP_STATUSES,
+            )
 
         body = resp.json()
         choices = body.get("choices") or []

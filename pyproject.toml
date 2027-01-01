@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grammaflow"
-version = "1.0.0"
+version = "1.7.0"
 description = "System-wide realtime AI grammar assistant for Windows (Grammarly alternative powered by DeepSeek, Gemini, Groq, OpenRouter, Ollama, or LanguageTool Free)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,4 +28,5 @@ classifiers = [
 grammaflow = "app:main"
 
 [tool.setuptools]
-py-modules = ["app", "ai_engine", "config", "text_utils", "ui", "uia_watcher", "win32_bridge"]
+packages = ["ui"]
+py-modules = ["app", "ai_engine", "config", "history_store", "make_icon", "security", "text_utils", "uia_watcher", "win32_bridge"]
