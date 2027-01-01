@@ -2,6 +2,21 @@
 
 All notable changes to **GrammaFlow** are documented in this file.
 
+## [1.7.0] — Per-App Auto Mode, Fallback Chain, Presets, SQLite History, DPAPI & Modular UI
+
+### Added
+- **Per-App Auto Mode (`config.py`, `app.py`, `ui/settings_pages.py`):** Automatically select a writing mode (`fix`, `formal`, `concise`, `academic`, `th_en`) by foreground Windows process name (e.g., `OUTLOOK.EXE → formal`, `Slack.exe → concise`), with 1-click starter chips and rule badge on `FloatingCard`.
+- **Provider Fallback Chain & Auto-Retry (`ai_engine.py`):** Retries transient errors (`408`/`429`/`5xx`/timeouts/connection errors) with exponential backoff and `Retry-After` support, then automatically falls back across configured providers (skipping unconfigured API-key providers) while surfacing `fallback from <provider>`.
+- **Custom Rewrite Presets (`config.py`, `ui/settings_pages.py`, `ui/floating.py`):** Create, delete, reset, and toggle visibility (`Card`) for custom Refine chips across both the Playground and `FloatingCard`, with starter templates (`EN→TH`, `Polite Reply`, `Commit Msg`).
+- **Persistent SQLite History (`history_store.py`, `ui/history_page.py`):** WAL-backed local database (`%APPDATA%\GrammaFlow\history.db`) with instant debounced search, mode filtering, inline diff/clean preview, glossary term promotion, retention pruning, privacy toggle, JSON/CSV export, and confirmed Clear All.
+- **Windows DPAPI Key Protection (`security.py`, `config.py`):** API keys are transparently encrypted on disk with current-user `CryptProtectData` (`dpapi:` prefix), keeping seamless migration from legacy plaintext configs.
+- **Live Appearance Selector (`ui/theme.py`, `ui/settings_pages.py`, `app.py`):** Added `System | Light | Dark` theme switching in **Behavior → Appearance** with automatic 5-second OS theme sync when set to `System`.
+- **GitHub Actions CI/CD (`.github/workflows/ci.yml`):** Automated Windows test matrix (Python `3.10`/`3.12`), byte-compile check, and PyInstaller `.exe` build/release workflow.
+
+### Changed
+- **Modular `ui/` Package:** Split monolithic `ui.py` into `ui/theme.py`, `ui/widgets.py`, `ui/floating.py`, `ui/dashboard.py`, `ui/settings_pages.py`, and `ui/history_page.py` with smooth `ScrollableFrame` containers and 5 focused sidebar items.
+- **Clean Vector UI Status:** Removed remaining raw emoji characters from floating pill messages and number-safety warnings (vector icon renders alongside warning text).
+
 ## [1.6.0] — Anti-Aliased Rounded Studio UI & Unified Playground
 
 ### Changed

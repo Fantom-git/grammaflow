@@ -31,6 +31,8 @@ echo [3/3] Building single-file Windows executable (dist\GrammaFlow.exe)...
   --icon "grammaflow.ico" ^
   --hidden-import "PIL.Image" ^
   --hidden-import "PIL.ImageDraw" ^
+  --hidden-import "sqlite3" ^
+  --collect-submodules "ui" ^
   "app.py"
 
 if errorlevel 1 (

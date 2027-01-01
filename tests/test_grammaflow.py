@@ -501,5 +501,197 @@ class TestBrandIconGenerator(unittest.TestCase):
             self.assertTrue(tray_ico.exists() and tray_ico.stat().st_size > 500)
 
 
+class TestSecurityDPAPI(unittest.TestCase):
+    def test_encrypt_decrypt_roundtrip_and_config_storage(self) -> None:
+        from security import DPAPI_PREFIX, decrypt_secret, encrypt_secret, is_dpapi_available
+
+        secret = "sk-test-grammaflow-dpapi-12345"
+        enc = encrypt_secret(secret)
+        if is_dpapi_available():
+            self.assertTrue(enc.startswith(DPAPI_PREFIX))
+            self.assertNotIn(secret, enc)
+            # Idempotent on already-encrypted strings
+            self.assertEqual(encrypt_secret(enc), enc)
+            # Corrupted DPAPI blob fails safely to empty string
+            self.assertEqual(decrypt_secret(DPAPI_PREFIX + "!!!not-valid-base64!!!"), "")
+        self.assertEqual(decrypt_secret(enc), secret)
+        # Legacy plaintext passes through seamlessly
+        self.assertEqual(decrypt_secret("legacy-plain-key"), "legacy-plain-key")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg = AppConfig(provider="deepseek")
+            cfg.api_keys["deepseek"] = secret
+            save_config(cfg, cfg_path)
+            raw_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if is_dpapi_available():
+                self.assertTrue(raw_json["api_keys"]["deepseek"].startswith(DPAPI_PREFIX))
+            loaded = load_config(cfg_path)
+            self.assertEqual(loaded.get_api_key("deepseek"), secret)
+
+
+class TestPerAppModesAndPresets(unittest.TestCase):
+    def test_per_app_auto_mode_and_config_roundtrip(self) -> None:
+        cfg = AppConfig(default_mode="fix", app_modes={"OUTLOOK.EXE": "formal", "Slack.exe": "concise"})
+        self.assertEqual(cfg.get_mode_for_app("outlook.exe"), ("formal", True))
+        self.assertEqual(cfg.get_mode_for_app("C:\\Apps\\SLACK.EXE"), ("concise", True))
+        self.assertEqual(cfg.get_mode_for_app("notepad.exe"), ("fix", False))
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.json"
+            cfg.appearance = "light"
+            cfg.fallback_providers = ["groq", "languagetool"]
+            cfg.retry_count = 2
+            cfg.custom_presets = [
+                {"id": "en_th", "label": "EN→TH", "instruction": "Translate to Thai.", "show_in_card": True},
+                {"id": "hidden", "label": "Hidden", "instruction": "Hidden rule.", "show_in_card": False},
+            ]
+            save_config(cfg, path)
+            loaded = load_config(path)
+            self.assertEqual(loaded.appearance, "light")
+            self.assertEqual(loaded.fallback_providers, ["groq", "languagetool"])
+            self.assertEqual(loaded.retry_count, 2)
+            self.assertEqual(loaded.get_mode_for_app("OUTLOOK.EXE"), ("formal", True))
+            card_presets = loaded.get_card_presets()
+            self.assertEqual([p["id"] for p in card_presets], ["en_th"])
+
+
+class TestFallbackAndRetry(unittest.TestCase):
+    def test_transient_429_retries_and_recovers_without_fallback(self) -> None:
+        slept: list[float] = []
+        engine = GrammarEngine(sleep_fn=slept.append)
+        cfg = AppConfig(provider="deepseek", fallback_providers=["languagetool"], retry_count=2, retry_backoff_ms=300)
+        cfg.api_keys["deepseek"] = "sk-ds"
+
+        r429 = MagicMock(status_code=429, text="rate limit", headers={"Retry-After": "0.1"})
+        r200 = MagicMock(status_code=200)
+        r200.json.return_value = {
+            "choices": [{"message": {"content": '{"has_issues": true, "corrected": "She goes.", "summary": "Fixed verb."}'}}],
+            "usage": {"total_tokens": 20},
+        }
+        with patch.object(engine._session, "post", side_effect=[r429, r200]) as mock_post:
+            res = engine.check("She go.", cfg, bypass_cache=True)
+
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(len(slept), 1)
+        self.assertEqual(res.provider, "deepseek")
+        self.assertEqual(res.fallback_from, "")
+        self.assertEqual(res.attempts, 2)
+        self.assertEqual(res.corrected, "She goes.")
+
+    def test_fallback_skips_unconfigured_and_uses_languagetool(self) -> None:
+        engine = GrammarEngine(sleep_fn=lambda _s: None)
+        cfg = AppConfig(
+            provider="deepseek",
+            fallback_providers=["groq", "languagetool"],
+            retry_count=1,
+            retry_backoff_ms=200,
+        )
+        cfg.api_keys["deepseek"] = "sk-ds"
+        cfg.api_keys["groq"] = ""  # unconfigured -> should be skipped
+
+        r401 = MagicMock(status_code=401, text="bad key", headers={})
+        lt_ok = MagicMock(status_code=200)
+        lt_ok.json.return_value = {
+            "matches": [{"offset": 4, "length": 2, "replacements": [{"value": "goes"}], "shortMessage": "Verb"}]
+        }
+        with patch.object(engine._session, "post", side_effect=[r401, lt_ok]) as mock_post:
+            res = engine.check("She go.", cfg, bypass_cache=True)
+
+        # 401 is non-transient -> no retry on deepseek, skips groq, succeeds on languagetool
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(res.provider, "languagetool")
+        self.assertEqual(res.fallback_from, "deepseek")
+        self.assertEqual(res.corrected, "She goes.")
+
+
+class TestHistoryStore(unittest.TestCase):
+    def test_persistence_search_prune_delete_and_export(self) -> None:
+        from ai_engine import GrammarResult
+        from history_store import HistoryStore
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "history.db"
+            store = HistoryStore(db)
+            try:
+                for i in range(15):
+                    store.add(
+                        GrammarResult(
+                            original=f"Draft text {i}",
+                            corrected=f"Clean text {i}",
+                            has_issues=True,
+                            summary="Polished",
+                            provider="deepseek",
+                            model="deepseek-chat",
+                            mode="formal" if i % 2 == 0 else "concise",
+                            latency_ms=100,
+                            tokens_used=25,
+                        ),
+                        process_name="OUTLOOK.EXE" if i % 2 == 0 else "Slack.exe",
+                        max_entries=12,
+                    )
+                # Retention pruned to 12
+                self.assertEqual(store.count(), 12)
+                # Search by app + mode filter
+                hits = store.search(query="outlook", mode="formal")
+                self.assertTrue(len(hits) > 0)
+                self.assertTrue(all(h.mode == "formal" and "OUTLOOK" in h.process_name for h in hits))
+
+                # Export JSON & CSV
+                json_out = Path(td) / "hist.json"
+                csv_out = Path(td) / "hist.csv"
+                self.assertEqual(store.export_json(json_out, hits), len(hits))
+                self.assertEqual(store.export_csv(csv_out, hits), len(hits))
+                self.assertTrue(json_out.exists() and csv_out.exists())
+                self.assertEqual(len(json.loads(json_out.read_text(encoding="utf-8"))), len(hits))
+
+                # Delete one entry and verify
+                victim_id = hits[0].id
+                self.assertTrue(store.delete(victim_id))
+                self.assertEqual(store.count(), 11)
+            finally:
+                store.close()
+
+            # Re-open verifies persistence across restarts
+            reopened = HistoryStore(db)
+            try:
+                self.assertEqual(reopened.count(), 11)
+                reopened.clear()
+                self.assertEqual(reopened.count(), 0)
+            finally:
+                reopened.close()
+
+
+class TestAppleThemeContrast(unittest.TestCase):
+    def test_wcag_aa_contrast_and_theme_switch(self) -> None:
+        from ui import DARK_THEME, LIGHT_THEME, contrast_ratio, get_theme, set_appearance
+
+        for palette_name, t in (("light", LIGHT_THEME), ("dark", DARK_THEME)):
+            pairs = [
+                ("text_primary on bg_cell", t.text_primary, t.bg_cell),
+                ("text_secondary on bg_cell", t.text_secondary, t.bg_cell),
+                ("text_muted on bg_cell", t.text_muted, t.bg_cell),
+                ("text_primary on bg_grouped", t.text_primary, t.bg_grouped),
+                ("text_muted on bg_grouped", t.text_muted, t.bg_grouped),
+                ("text_on_accent on accent_fill", t.text_on_accent, t.accent_fill),
+                ("accent_text on bg_cell", t.accent_text, t.bg_cell),
+                ("text_on_accent on err_fill", t.text_on_accent, t.err_fill),
+                ("del_fg on del_bg", t.del_fg, t.del_bg),
+                ("ins_fg on ins_bg", t.ins_fg, t.ins_bg),
+                ("warn on warn_bg", t.warn, t.warn_bg),
+            ]
+            for label, fg, bg in pairs:
+                ratio = contrast_ratio(fg, bg)
+                self.assertGreaterEqual(ratio, 4.5, f"{palette_name} {label} = {ratio:.2f}:1 (< 4.5:1)")
+
+        set_appearance("light")
+        self.assertFalse(get_theme().is_dark)
+        changed = set_appearance("dark")
+        self.assertTrue(changed)
+        self.assertTrue(get_theme().is_dark)
+        # Switching back to system leaves no error
+        set_appearance("system")
+
+
 if __name__ == "__main__":
     unittest.main()
